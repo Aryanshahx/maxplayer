@@ -162,6 +162,7 @@ class AudioPlayerHolder extends ChangeNotifier {
       await p.open(Media(path), play: true);
       if (token != _token) return;
       await _mpvSetProp(p, 'volume-max', '200');
+      unawaited(NativeBridge.maxOutMediaVolume());
       currentIndex = index;
       position = Duration.zero;
       _applyVolume();

@@ -180,7 +180,12 @@ class _PlayerScreenState extends State<PlayerScreen>
   bool _failed = false;
 
   /// v1.0.20: one-shot hedge for the volume boost — see _playingSub below.
-  bool _volumeMaxArmed = false;
+  /// Guards _open against superseded async completions (queue-next
+  /// racing a normal open): only the newest generation may touch
+  /// the engine after an await. (Replaces the old one-shot
+  /// _volumeMaxArmed flag: the ceiling is now re-asserted on every
+  /// play transition, so no latch is needed.)
+  int _openGen = 0;
   bool _buffering = false;
   // v1.0.1+63: live TV buffer percentage (0-100) shown during fills.
   double _bufferPct = 0;
@@ -344,10 +349,16 @@ class _PlayerScreenState extends State<PlayerScreen>
         // the one spot where a 'volume-max' write is guaranteed to stick;
         // re-applying the gain afterwards re-covers a level that was
         // already clamped by a lost/ignored ceiling.
-        if (!_volumeMaxArmed) {
-          _volumeMaxArmed = true;
-          unawaited(_mpvSet('volume-max', '200').then((_) => _applyVolume()));
-        }
+        unawaited(
+          _mpvSet('volume-max', '200').then((_) {
+            _applyVolume();
+            // Re-assert the device stream at max on every play: the
+            // user may have lowered it via the shade/Bluetooth panel
+            // since the player opened, which silently re-caps the
+            // in-app scale at the system level (the +90 regression).
+            unawaited(NativeBridge.maxOutMediaVolume());
+          }),
+        );
       } else {
         WakelockPlus.disable();
         unawaited(_savePosition());
@@ -424,9 +435,10 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   Future<void> _open(String path, {required bool offerResume}) async {
     CrashLog.crumb('player.open', {'path': path});
-    _volumeMaxArmed = false;
+    final gen = ++_openGen;
     try {
       await _player.open(_mediaFor(path), play: true);
+      if (!mounted || gen != _openGen) return; // superseded/disposed mid-open
       // v1.0.1+20: trailer-only — attach (or clear) the separate audio
       // track that 720p+ video-only DASH streams arrive with. Device
       // videos never take this branch.
@@ -677,10 +689,13 @@ class _PlayerScreenState extends State<PlayerScreen>
       _currentPath = file.path;
       _softwareDecodeRetried = false;
       _uaRetried = false;
+      _trailerAudioUrl = null;
       _title = asset?.title ?? 'Video';
       if (mounted) setState(() {});
-      await _player.open(Media(file.path), play: true);
-      unawaited(_player.setRate(_settings.playbackRate));
+      // Route through _open (was a bare _player.open): queue-next now
+      // gets the volume-max ceiling, gain re-apply, generation guard
+      // and thumb-strip generation exactly like a normal open.
+      await _open(file.path, offerResume: false);
     } catch (e) {
       CrashLog.error('queue.next_failed', e, {'id': id});
       _emitSnack('Could not play the selected video in queue');
@@ -728,6 +743,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         unawaited(_player.setRate(_settings.playbackRate));
         if (mounted) {
           setState(() => _ready = true);
+          unawaited(_mpvSet('volume-max', '200').then((_) => _applyVolume()));
           _emitSnack('Trailer: switched to compatible quality');
         }
         return;
@@ -742,6 +758,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         await _player.open(_mediaFor(_currentPath), play: true);
         unawaited(_player.setRate(_settings.playbackRate));
         if (mounted) setState(() => _ready = true);
+        unawaited(_mpvSet('volume-max', '200').then((_) => _applyVolume()));
         return;
       } catch (e2) {
         CrashLog.error('player.sw_fallback_failed', e2);
@@ -758,6 +775,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         );
         unawaited(_player.setRate(_settings.playbackRate));
         if (mounted) setState(() => _ready = true);
+        unawaited(_mpvSet('volume-max', '200').then((_) => _applyVolume()));
         return;
       } catch (e3) {
         CrashLog.error('player.ua_fallback_failed', e3);
@@ -1082,7 +1100,13 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// or null until the strip is ready.
   String? _scrubThumbPath(double fraction) {
     final dir = _thumbStripDir;
-    if (dir == null) return null;
+    if (dir == null) {
+      // Strip not ready yet (still generating, or this file arrived
+      // via queue-next): kick generation now so frames appear
+      // mid-drag instead of the bubble staying blank all scrub.
+      if (!widget.isStream) unawaited(_ensureThumbStrip(_currentPath));
+      return null;
+    }
     const count = 36;
     final i = (fraction.clamp(0.0, 1.0) * (count - 1)).round();
     return '$dir/f_${i.toString().padLeft(3, '0')}.jpg';
@@ -3773,6 +3797,7 @@ class _ScrubBubble extends StatelessWidget {
                       File(thumbPath!),
                       fit: BoxFit.cover,
                       gaplessPlayback: true,
+                      cacheWidth: 260,
                       // Frames can arrive mid-drag.
                       errorBuilder: (_, _, _) => const _NoThumb(),
                     )

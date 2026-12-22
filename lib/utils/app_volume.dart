@@ -31,6 +31,7 @@ class AppVolume extends ChangeNotifier {
   bool muted = false;
 
   bool _loaded = false;
+  Timer? _saveTimer;
 
   Future<void> load() async {
     if (_loaded) return;
@@ -84,13 +85,19 @@ class AppVolume extends ChangeNotifier {
   }
 
   Future<void> _save() async {
-    try {
-      final p = await SharedPreferences.getInstance();
-      await p.setDouble(_kLevel, level);
-      await p.setBool(_kMuted, muted);
-    } catch (_) {
-      // Persistence is best-effort; volume still works in-session.
-    }
+    // Debounced: hardware-key holds and swipe drags fire dozens of
+    // steps a second; a SharedPreferences write per notch caused
+    // jank mid-drag. 400ms of quiet = one write.
+    _saveTimer?.cancel();
+    _saveTimer = Timer(const Duration(milliseconds: 400), () async {
+      try {
+        final p = await SharedPreferences.getInstance();
+        await p.setDouble(_kLevel, level);
+        await p.setBool(_kMuted, muted);
+      } catch (_) {
+        // Persistence is best-effort; volume still works in-session.
+      }
+    });
   }
 }
 

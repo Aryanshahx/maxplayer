@@ -346,8 +346,22 @@ class MainActivity : FlutterFragmentActivity() {
                 "thumbStripEnsure" -> {
                     val p = call.argument<String>("path")
                     executor.execute {
-                        val dir = thumbStripEnsureSync(p)
-                        mainHandler.post { result.success(dir) }
+                        // Reply as soon as the strip directory exists
+                        // (after frame 0); the remaining frames keep
+                        // generating here and appear mid-scrub. Before
+                        // this, Dart waited for all 36 extractions.
+                        var replied = false
+                        val ready: (String?) -> Unit = { d ->
+                            if (!replied) {
+                                replied = true
+                                mainHandler.post { result.success(d) }
+                            }
+                        }
+                        try {
+                            thumbStripEnsureSync(p, ready)
+                        } catch (_: Throwable) {
+                            ready(null)
+                        }
                     }
                 }
 
@@ -1148,68 +1162,101 @@ class MainActivity : FlutterFragmentActivity() {
     // Scrub thumbnail strip: N small JPEG frames for the seek-preview bubble.
     // ---------------------------------------------------------------------------
 
-    private fun thumbStripEnsureSync(path: String?): String? {
-        if (path.isNullOrEmpty() || path.startsWith("http")) return null
+    private fun thumbStripEnsureSync(path: String?, onReady: (String?) -> Unit) {
+        if (path.isNullOrEmpty() || path.startsWith("http")) {
+            onReady(null)
+            return
+        }
         val src = File(path)
-        if (!src.exists()) return null
+        if (!src.exists()) {
+            onReady(null)
+            return
+        }
         val count = 36
         val dir = File(cacheDir, "thumbstrip_" + md5(path))
+        var replied = false
+        fun replyOnce() {
+            if (!replied) {
+                replied = true
+                onReady(dir.absolutePath)
+            }
+        }
+        var retriever: MediaMetadataRetriever? = null
         try {
             if (dir.isDirectory) {
                 val have =
                     dir.listFiles()?.count { it.name.endsWith(".jpg") } ?: 0
                 if (have >= count) {
                     dir.setLastModified(System.currentTimeMillis())
-                    return dir.absolutePath
+                    replyOnce()
+                    return
                 }
             }
-            val retriever = MediaMetadataRetriever()
-            try {
-                retriever.setDataSource(path)
-                val durMs = retriever.extractMetadata(
-                    MediaMetadataRetriever.METADATA_KEY_DURATION
-                )?.toLongOrNull() ?: 0L
-                if (durMs <= 0L) return null
-                dir.mkdirs()
-                for (i in 0 until count) {
-                    val us = durMs * 1000L * i / (count - 1)
-                    val thumb = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                        try {
-                            retriever.getScaledFrameAtTime(
-                                us,
-                                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                                160,
-                                90,
-                            )
-                        } catch (_: Throwable) {
-                            retriever.getFrameAtTime(
-                                us,
-                                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                            )?.let { scaleToWidth(it, 160) }
-                        }
-                    } else {
-                        retriever.getFrameAtTime(
-                            us,
-                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        )?.let { scaleToWidth(it, 160) }
-                    }
-                    if (thumb != null) {
-                        FileOutputStream(File(dir, "f_%03d.jpg".format(i)))
-                            .use { out ->
-                                thumb.compress(Bitmap.CompressFormat.JPEG, 65, out)
-                            }
-                        thumb.recycle()
-                    }
-                }
-            } finally {
-                retriever.release()
+            val r = MediaMetadataRetriever()
+            retriever = r
+            r.setDataSource(path)
+            val durMs = r.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_DURATION
+            )?.toLongOrNull() ?: 0L
+            if (durMs <= 0L) {
+                onReady(null)
+                return
             }
+            dir.mkdirs()
+            for (i in 0 until count) {
+                val outFile = File(dir, "f_%03d.jpg".format(i))
+                if (outFile.exists() && outFile.length() > 0) {
+                    if (i == 0) replyOnce()
+                    continue
+                }
+                val us = durMs * 1000L * i / (count - 1)
+                val thumb = scaledFrameAt(r, us, 160, 90)
+                if (thumb != null) {
+                    // Atomic write: Dart never decodes a half-written JPEG.
+                    val tmp = File(dir, "f_%03d.jpg.tmp".format(i))
+                    FileOutputStream(tmp).use { out ->
+                        thumb.compress(Bitmap.CompressFormat.JPEG, 65, out)
+                    }
+                    thumb.recycle()
+                    tmp.renameTo(outFile)
+                }
+                if (i == 0) replyOnce()
+            }
+            replyOnce()
             pruneThumbStrips()
-            return dir.absolutePath
         } catch (_: Throwable) {
-            return null
+            if (!replied) onReady(null)
+        } finally {
+            try { retriever?.release() } catch (_: Throwable) {}
         }
     }
+
+    /**
+     * Scaled-only frame grab. The old fallback used getFrameAtTime, which
+     * returns a FULL-resolution bitmap (a 4K frame is ~33 MB before the
+     * inevitable second scaled copy) — an OOM crash risk on low-end
+     * devices. Below API 27 there is no scaled grab, so return null
+     * (callers show a placeholder) instead of risking the bitmap.
+     */
+    private fun scaledFrameAt(
+        r: MediaMetadataRetriever,
+        us: Long,
+        w: Int,
+        h: Int,
+    ): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) return null
+        return try {
+            r.getScaledFrameAtTime(
+                us,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                w,
+                h,
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
 
     private fun thumbStripDirs(): List<File> {
         val list = cacheDir.listFiles() ?: return emptyList()
@@ -1700,26 +1747,7 @@ class MainActivity : FlutterFragmentActivity() {
                 MediaMetadataRetriever.METADATA_KEY_DURATION
             )?.toLongOrNull() ?: 0L
             val seekUs = if (durMs > 2000L) 1000000L else durMs * 1000L / 2L
-            val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                try {
-                    retriever.getScaledFrameAtTime(
-                        seekUs,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        320,
-                        180,
-                    )
-                } catch (_: Throwable) {
-                    retriever.getFrameAtTime(
-                        seekUs,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    )
-                }
-            } else {
-                retriever.getFrameAtTime(
-                    seekUs,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                )
-            }
+            val frame = scaledFrameAt(retriever, seekUs, 320, 180)
             if (frame == null) {
                 null
             } else {
